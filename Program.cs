@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
@@ -62,8 +63,20 @@ public class AppConfig
     public bool HotkeysEnabled { get; set; } = true;
     public string PanicHotkey { get; set; } = "Ctrl+Shift+Space";
     public bool MinimizeToTray { get; set; } = true;
+
+    // Fish Audio TTS & Live Mic Voice Changer
     public string FishApiKey { get; set; } = "";
     public string FishModel { get; set; } = "s3-pro-free";
+    public string LiveVoiceMode { get; set; } = "ptt"; // ptt | vad
+    public string LiveVoicePttKey { get; set; } = "CapsLock";
+    public float LiveVoiceThreshold { get; set; } = 0.04f;
+    public int LiveVoiceSilenceMs { get; set; } = 650;
+    public bool LiveVoiceMonitorSelf { get; set; } = true;
+    public bool LiveVoiceKeepEmotions { get; set; } = true;
+    public string LiveVoiceLanguage { get; set; } = "";
+    public string LiveVoiceRefId { get; set; } = "";
+    public float LiveVoiceSpeed { get; set; } = 1.0f;
+
     public List<FishVoiceModel> FishVoices { get; set; } = new();
     public List<BoardModel> Boards { get; set; } = new();
 }
@@ -109,14 +122,21 @@ public class MainForm : Form
     private IntPtr _hookId = IntPtr.Zero;
     private LowLevelKeyboardProc _hookProc;
     private readonly HashSet<uint> _heldVks = new();
+    private uint _pttHeldVk;
     private Dictionary<string, string> _hotkeyMap = new(StringComparer.OrdinalIgnoreCase);
     private bool _suppressHotkeys;
+
+    // Live Voice pipeline state
+    private readonly SemaphoreSlim _livePlayLock = new(1, 1);
+    private readonly Dictionary<string, (string text, string filePath)> _liveClips = new();
+    private readonly Queue<string> _liveClipOrder = new();
+    private string _liveStatus = "off";
 
     private readonly WebView2 _web = new();
     private readonly AudioEngine _audio = new();
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(45) };
     private readonly NotifyIcon _tray = new();
-    private readonly System.Windows.Forms.Timer _progressTimer = new() { Interval = 90 };
+    private readonly System.Windows.Forms.Timer _progressTimer = new() { Interval = 85 };
     private readonly Dictionary<string, int> _lastPoolIndex = new();
     private readonly Random _rng = new();
 
@@ -165,10 +185,18 @@ public class MainForm : Form
         {
             if (_web.CoreWebView2 == null) return;
             var prog = _audio.GetProgressSnapshot();
-            SendToUi(new { type = "progress", active = prog, recording = _audio.IsRecording });
+            SendToUi(new
+            {
+                type = "progress",
+                active = prog,
+                recording = _audio.IsRecording,
+                liveActive = _audio.IsLiveVoiceActive,
+                liveCapturing = _audio.IsLiveCapturing,
+                liveStatus = _liveStatus,
+                micLevel = Math.Round(_audio.CurrentMicLevel, 3)
+            });
         };
 
-        // Ensure hotkeys never stay suppressed when alt-tabbing to a game or Discord
         Deactivate += (_, _) => _suppressHotkeys = false;
 
         Load += async (_, _) => await InitWebViewAsync();
@@ -279,6 +307,8 @@ public class MainForm : Form
             inputs = _audio.GetInputDevices(),
             passthroughActive = _audio.IsPassthroughActive,
             recording = _audio.IsRecording,
+            liveActive = _audio.IsLiveVoiceActive,
+            liveStatus = _liveStatus,
             toast,
             isError
         });
@@ -307,14 +337,59 @@ public class MainForm : Form
                     _cfg = JsonSerializer.Deserialize<AppConfig>(root.GetProperty("config").GetRawText(), JsonOpts);
                     SaveConfig();
                     RebuildHotkeyMap();
-                    if (_cfg.MicPassthrough)
+                    if (_audio.IsLiveVoiceActive)
+                    {
+                        _audio.UpdateLiveVoiceSettings(_cfg.LiveVoiceMode, _cfg.LiveVoiceThreshold, _cfg.LiveVoiceSilenceMs);
+                    }
+                    else if (_cfg.MicPassthrough)
                     {
                         var err = _audio.SetMicPassthrough(true, _cfg.MicDeviceId, _cfg.SecondaryDeviceId, _cfg.MicGain);
                         if (err != null) { _cfg.MicPassthrough = false; SaveConfig(); PushFullState(err, true); break; }
                     }
-                    else _audio.StopMicPassthrough();
+                    else
+                    {
+                        _audio.StopMicPassthrough();
+                    }
                     PushFullState();
                     break;
+
+                case "toggleLiveVoice":
+                    if (_audio.IsLiveVoiceActive) StopLiveVoicePipeline();
+                    else StartLiveVoicePipeline();
+                    break;
+
+                case "replayLiveClip":
+                    {
+                        string clipId = root.GetProperty("clipId").GetString();
+                        if (_liveClips.TryGetValue(clipId, out var clip) && File.Exists(clip.filePath))
+                            PlayLiveAudioFile(clip.filePath, forceMonitor: true);
+                        break;
+                    }
+
+                case "saveLiveClip":
+                    {
+                        string clipId = root.GetProperty("clipId").GetString();
+                        string sectionId = root.GetProperty("sectionId").GetString();
+                        if (_liveClips.TryGetValue(clipId, out var clip) && File.Exists(clip.filePath))
+                        {
+                            var sec = FindSection(sectionId) ?? GetActiveBoard()?.Sections.FirstOrDefault();
+                            if (sec != null)
+                            {
+                                string dest = Path.Combine(_soundsDir, $"live_{Guid.NewGuid():N}.mp3");
+                                File.Copy(clip.filePath, dest, true);
+                                string name = clip.text.Length > 22 ? clip.text[..22] + "…" : clip.text;
+                                sec.Pads.Add(new SoundPadModel
+                                {
+                                    Name = name,
+                                    FilePath = dest,
+                                    DurationSec = _audio.GetDuration(dest)
+                                });
+                                SaveConfig();
+                                PushFullState($"Saved \"{name}\" to soundboard!");
+                            }
+                        }
+                        break;
+                    }
 
                 case "playPad":
                     PlayPadById(root.GetProperty("padId").GetString());
@@ -448,6 +523,203 @@ public class MainForm : Form
         }
     }
 
+    // --- LIVE FISH AUDIO MIC -> ASR -> TTS PIPELINE ---
+    private void StartLiveVoicePipeline()
+    {
+        if (string.IsNullOrWhiteSpace(_cfg.FishApiKey))
+        {
+            PushFullState("Paste your Fish Audio API key first.", true);
+            return;
+        }
+
+        // Mute raw mic passthrough so real voice does not bleed into Discord/VB-Cable
+        _audio.StopMicPassthrough();
+        _pttHeldVk = 0;
+
+        var err = _audio.StartLiveVoice(
+            _cfg.MicDeviceId,
+            _cfg.LiveVoiceMode,
+            _cfg.LiveVoiceThreshold,
+            _cfg.LiveVoiceSilenceMs,
+            wavBytes => _ = ProcessLiveUtteranceAsync(wavBytes));
+
+        if (err != null)
+        {
+            _liveStatus = "off";
+            PushFullState(err, true);
+            return;
+        }
+
+        _liveStatus = _cfg.LiveVoiceMode == "ptt" ? "ready (hold PTT)" : "listening";
+        PushFullState(_cfg.LiveVoiceMode == "ptt"
+            ? $"Live Voice ON — hold {_cfg.LiveVoicePttKey} to talk!"
+            : "Live Voice ON — speak naturally!");
+    }
+
+    private void StopLiveVoicePipeline()
+    {
+        _pttHeldVk = 0;
+        _audio.StopLiveVoice();
+        _liveStatus = "off";
+
+        if (_cfg.MicPassthrough)
+            _audio.SetMicPassthrough(true, _cfg.MicDeviceId, _cfg.SecondaryDeviceId, _cfg.MicGain);
+
+        PushFullState("Live Voice stopped.");
+    }
+
+    private async Task ProcessLiveUtteranceAsync(byte[] wavBytes)
+    {
+        try
+        {
+            _liveStatus = "transcribing...";
+            var (text, asrErr) = await TranscribeFishAsrAsync(wavBytes);
+            if (asrErr != null)
+            {
+                _liveStatus = _audio.IsLiveVoiceActive ? "listening" : "off";
+                PushFullState(asrErr, true);
+                return;
+            }
+
+            text = Regex.Replace(text ?? "", @"<\|speaker:\d+\|>", "").Trim();
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                _liveStatus = _audio.IsLiveVoiceActive ? (_cfg.LiveVoiceMode == "ptt" ? "ready (hold PTT)" : "listening") : "off";
+                return;
+            }
+
+            _liveStatus = "synthesizing...";
+            var (mp3Bytes, ttsErr) = await GenerateFishTtsBytesAsync(
+                text,
+                _cfg.LiveVoiceRefId,
+                _cfg.FishModel,
+                _cfg.LiveVoiceSpeed);
+
+            if (ttsErr != null)
+            {
+                _liveStatus = _audio.IsLiveVoiceActive ? "listening" : "off";
+                PushFullState(ttsErr, true);
+                return;
+            }
+
+            string clipId = Guid.NewGuid().ToString("N")[..8];
+            string mp3Path = Path.Combine(_tempDir, $"live_tts_{clipId}.mp3");
+            await File.WriteAllBytesAsync(mp3Path, mp3Bytes);
+
+            lock (_liveClips)
+            {
+                _liveClips[clipId] = (text, mp3Path);
+                _liveClipOrder.Enqueue(clipId);
+                while (_liveClipOrder.Count > 8)
+                {
+                    string oldId = _liveClipOrder.Dequeue();
+                    if (_liveClips.Remove(oldId, out var oldClip))
+                        try { if (File.Exists(oldClip.filePath)) File.Delete(oldClip.filePath); } catch { }
+                }
+            }
+
+            SendToUi(new { type = "liveTranscript", id = clipId, text, time = DateTime.Now.ToString("HH:mm:ss") });
+
+            // Play live sentences sequentially so they never overlap each other
+            await _livePlayLock.WaitAsync();
+            try
+            {
+                _liveStatus = "speaking";
+                await PlayLiveAudioFileAsync(mp3Path, forceMonitor: false);
+            }
+            finally
+            {
+                _livePlayLock.Release();
+                _liveStatus = _audio.IsLiveVoiceActive
+                    ? (_cfg.LiveVoiceMode == "ptt" ? "ready (hold PTT)" : "listening")
+                    : "off";
+            }
+        }
+        catch (Exception ex)
+        {
+            _liveStatus = _audio.IsLiveVoiceActive ? "listening" : "off";
+            PushFullState($"Live Voice error: {ex.Message}", true);
+        }
+    }
+
+    private PlayOptions BuildLivePlayOptions(string mp3Path, bool forceMonitor)
+    {
+        bool hasSecondary = !string.IsNullOrWhiteSpace(_cfg.SecondaryDeviceId) && _cfg.SecondaryDeviceId != "none";
+        bool usePrimary = forceMonitor || _cfg.LiveVoiceMonitorSelf || !hasSecondary;
+
+        return new PlayOptions
+        {
+            PadId = "live_voice",
+            FilePath = mp3Path,
+            Volume = 1.0f,
+            Mode = "overlap",
+            PrimaryDeviceId = usePrimary ? _cfg.PrimaryDeviceId : "none",
+            SecondaryDeviceId = _cfg.SecondaryDeviceId,
+            PrimaryVolume = usePrimary ? _cfg.PrimaryVolume : 0f,
+            SecondaryVolume = _cfg.SecondaryVolume
+        };
+    }
+
+    private void PlayLiveAudioFile(string mp3Path, bool forceMonitor) =>
+        _audio.Play(BuildLivePlayOptions(mp3Path, forceMonitor));
+
+    private Task<string> PlayLiveAudioFileAsync(string mp3Path, bool forceMonitor) =>
+        _audio.PlayAndWaitAsync(BuildLivePlayOptions(mp3Path, forceMonitor));
+
+    private async Task<(string text, string error)> TranscribeFishAsrAsync(byte[] wavBytes)
+    {
+        using var form = new MultipartFormDataContent();
+        var audioPart = new ByteArrayContent(wavBytes);
+        audioPart.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
+        form.Add(audioPart, "audio", "speech.wav");
+        form.Add(new StringContent("true"), "ignore_timestamps");
+        form.Add(new StringContent("false"), "diarize");
+        form.Add(new StringContent(_cfg.LiveVoiceKeepEmotions ? "true" : "false"), "tag_audio_events");
+        if (!string.IsNullOrWhiteSpace(_cfg.LiveVoiceLanguage))
+            form.Add(new StringContent(_cfg.LiveVoiceLanguage.Trim()), "language");
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.fish.audio/v1/asr");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _cfg.FishApiKey.Trim());
+        req.Headers.Add("model", "transcribe-2-pro");
+        req.Content = form;
+
+        using var resp = await _http.SendAsync(req);
+        string body = await resp.Content.ReadAsStringAsync();
+        if (!resp.IsSuccessStatusCode)
+            return (null, $"Fish ASR {(int)resp.StatusCode}: {body[..Math.Min(120, body.Length)]}");
+
+        using var doc = JsonDocument.Parse(body);
+        string text = doc.RootElement.TryGetProperty("text", out var tEl) ? tEl.GetString() : "";
+        return (text, null);
+    }
+
+    private async Task<(byte[] mp3, string error)> GenerateFishTtsBytesAsync(string text, string referenceId, string model, float speed)
+    {
+        var body = new Dictionary<string, object>
+        {
+            ["text"] = text,
+            ["format"] = "mp3",
+            ["latency"] = "balanced",
+            ["prosody"] = new { speed = Math.Clamp(speed, 0.5f, 2.0f) }
+        };
+        if (!string.IsNullOrWhiteSpace(referenceId))
+            body["reference_id"] = referenceId.Trim();
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.fish.audio/v1/tts");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _cfg.FishApiKey.Trim());
+        req.Headers.Add("model", string.IsNullOrWhiteSpace(model) ? "s3-pro-free" : model.Trim());
+        req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+
+        using var resp = await _http.SendAsync(req);
+        if (!resp.IsSuccessStatusCode)
+        {
+            string errBody = await resp.Content.ReadAsStringAsync();
+            return (null, $"Fish TTS {(int)resp.StatusCode}: {errBody[..Math.Min(120, errBody.Length)]}");
+        }
+
+        return (await resp.Content.ReadAsByteArrayAsync(), null);
+    }
+
     private async Task RunFishTtsAsync(string text, string referenceId, string model, float speed, bool saveToPad, string padName, string sectionId)
     {
         if (string.IsNullOrWhiteSpace(_cfg.FishApiKey))
@@ -465,31 +737,14 @@ public class MainForm : Form
 
         try
         {
-            var body = new Dictionary<string, object>
+            var (mp3, err) = await GenerateFishTtsBytesAsync(text, referenceId, model, speed);
+            if (err != null)
             {
-                ["text"] = text,
-                ["format"] = "mp3",
-                ["latency"] = "balanced",
-                ["prosody"] = new { speed = Math.Clamp(speed, 0.5f, 2.0f) }
-            };
-            if (!string.IsNullOrWhiteSpace(referenceId))
-                body["reference_id"] = referenceId.Trim();
-
-            using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.fish.audio/v1/tts");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _cfg.FishApiKey.Trim());
-            req.Headers.Add("model", string.IsNullOrWhiteSpace(model) ? "s3-pro-free" : model.Trim());
-            req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
-
-            using var resp = await _http.SendAsync(req);
-            if (!resp.IsSuccessStatusCode)
-            {
-                string errBody = await resp.Content.ReadAsStringAsync();
                 SendToUi(new { type = "ttsDone" });
-                PushFullState($"Fish Audio {(int)resp.StatusCode}: {errBody[..Math.Min(120, errBody.Length)]}", true);
+                PushFullState(err, true);
                 return;
             }
 
-            byte[] mp3 = await resp.Content.ReadAsByteArrayAsync();
             string outPath = saveToPad
                 ? Path.Combine(_soundsDir, $"tts_{Guid.NewGuid():N}.mp3")
                 : Path.Combine(_tempDir, $"tts_live_{Guid.NewGuid():N}.mp3");
@@ -677,7 +932,7 @@ public class MainForm : Form
         if (err != null) PushFullState(err, true);
     }
 
-    // --- GLOBAL LOW-LEVEL KEYBOARD HOOK (ANY KEY, NUMPAD, GAMES, NON-BLOCKING) ---
+    // --- GLOBAL LOW-LEVEL KEYBOARD HOOK (ANY KEY, NUMPAD, PTT, NON-BLOCKING) ---
     private void InstallKeyboardHook()
     {
         UninstallKeyboardHook();
@@ -728,10 +983,15 @@ public class MainForm : Form
             if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
             {
                 _heldVks.Remove(kb.vkCode);
+                if (_pttHeldVk != 0 && kb.vkCode == _pttHeldVk)
+                {
+                    _pttHeldVk = 0;
+                    _audio.SetPttHeld(false);
+                }
             }
-            else if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && _cfg.HotkeysEnabled && !_suppressHotkeys)
+            else if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !_suppressHotkeys)
             {
-                if (_heldVks.Add(kb.vkCode)) // Ignore auto-repeat while holding a key
+                if (_heldVks.Add(kb.vkCode))
                 {
                     bool extended = (kb.flags & 0x01) != 0;
                     string keyName = MapVkToKeyName(kb.vkCode, extended);
@@ -742,9 +1002,20 @@ public class MainForm : Form
                         if ((GetAsyncKeyState(0x12) & 0x8000) != 0) sb.Append("Alt+");
                         if ((GetAsyncKeyState(0x10) & 0x8000) != 0) sb.Append("Shift+");
                         sb.Append(keyName);
-
                         string combo = sb.ToString();
-                        if (_hotkeyMap.TryGetValue(combo, out var action))
+
+                        // Live Voice Push-to-Talk check
+                        if (_audio.IsLiveVoiceActive &&
+                            _cfg.LiveVoiceMode == "ptt" &&
+                            !string.IsNullOrWhiteSpace(_cfg.LiveVoicePttKey) &&
+                            combo.Equals(_cfg.LiveVoicePttKey.Trim(), StringComparison.OrdinalIgnoreCase))
+                        {
+                            _pttHeldVk = kb.vkCode;
+                            _audio.SetPttHeld(true);
+                            return CallNextHookEx(_hookId, nCode, wParam, lParam);
+                        }
+
+                        if (_cfg.HotkeysEnabled && _hotkeyMap.TryGetValue(combo, out var action))
                         {
                             BeginInvoke(() => ExecuteHotkeyAction(action));
                         }
@@ -776,21 +1047,14 @@ public class MainForm : Form
 
     private static string MapVkToKeyName(uint vk, bool extended)
     {
-        // Ignore pure modifier keys
         if (vk is 0x10 or 0x11 or 0x12 or 0x5B or 0x5C or >= 0xA0 and <= 0xA5)
             return null;
 
-        // Letters A-Z & top-row digits 0-9 (layout-independent)
         if (vk is >= 0x41 and <= 0x5A) return ((char)vk).ToString();
         if (vk is >= 0x30 and <= 0x39) return ((char)vk).ToString();
-
-        // Function keys F1-F24
         if (vk is >= 0x70 and <= 0x87) return $"F{vk - 0x6F}";
-
-        // Numpad 0-9 when NumLock is ON
         if (vk is >= 0x60 and <= 0x69) return $"Numpad{vk - 0x60}";
 
-        // Numpad 0-9 & Decimal when NumLock is OFF (non-extended nav keys)
         if (!extended)
         {
             switch (vk)
