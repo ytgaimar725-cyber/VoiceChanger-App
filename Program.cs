@@ -59,6 +59,7 @@ public class AppConfig
     public float SecondaryVolume { get; set; } = 1.0f;
     public bool MicPassthrough { get; set; } = false;
     public float MicGain { get; set; } = 1.0f;
+    public bool HotkeysEnabled { get; set; } = true;
     public string PanicHotkey { get; set; } = "Ctrl+Shift+Space";
     public bool MinimizeToTray { get; set; } = true;
     public string FishApiKey { get; set; } = "";
@@ -72,20 +73,50 @@ public class MainForm : Form
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-    [DllImport("user32.dll")]
-    private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr GetModuleHandle(string lpModuleName);
 
     [DllImport("user32.dll")]
-    private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+    private static extern short GetAsyncKeyState(int vKey);
 
-    private const int WM_HOTKEY = 0x0312;
+    private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KBDLLHOOKSTRUCT
+    {
+        public uint vkCode;
+        public uint scanCode;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    private const int WH_KEYBOARD_LL = 13;
+    private const int WM_KEYDOWN = 0x0100;
+    private const int WM_KEYUP = 0x0101;
+    private const int WM_SYSKEYDOWN = 0x0104;
+    private const int WM_SYSKEYUP = 0x0105;
+
+    private IntPtr _hookId = IntPtr.Zero;
+    private LowLevelKeyboardProc _hookProc;
+    private readonly HashSet<uint> _heldVks = new();
+    private Dictionary<string, string> _hotkeyMap = new(StringComparer.OrdinalIgnoreCase);
+    private bool _suppressHotkeys;
 
     private readonly WebView2 _web = new();
     private readonly AudioEngine _audio = new();
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(45) };
     private readonly NotifyIcon _tray = new();
     private readonly System.Windows.Forms.Timer _progressTimer = new() { Interval = 90 };
-    private readonly Dictionary<int, string> _hotkeyMap = new();
     private readonly Dictionary<string, int> _lastPoolIndex = new();
     private readonly Random _rng = new();
 
@@ -137,6 +168,9 @@ public class MainForm : Form
             SendToUi(new { type = "progress", active = prog, recording = _audio.IsRecording });
         };
 
+        // Ensure hotkeys never stay suppressed when alt-tabbing to a game or Discord
+        Deactivate += (_, _) => _suppressHotkeys = false;
+
         Load += async (_, _) => await InitWebViewAsync();
         FormClosing += OnClosingHandler;
     }
@@ -164,7 +198,7 @@ public class MainForm : Form
             Hide();
             return;
         }
-        UnregisterAllHotkeys();
+        UninstallKeyboardHook();
         _progressTimer.Stop();
         _audio.Dispose();
         _tray.Visible = false;
@@ -183,7 +217,9 @@ public class MainForm : Form
         using var reader = new StreamReader(stream!);
         _web.NavigateToString(reader.ReadToEnd());
 
-        RegisterAllHotkeys();
+        RebuildHotkeyMap();
+        InstallKeyboardHook();
+
         if (_cfg.MicPassthrough)
             _audio.SetMicPassthrough(true, _cfg.MicDeviceId, _cfg.SecondaryDeviceId, _cfg.MicGain);
         _progressTimer.Start();
@@ -263,10 +299,14 @@ public class MainForm : Form
                     PushFullState();
                     break;
 
+                case "setSuppressHotkeys":
+                    _suppressHotkeys = root.GetProperty("value").GetBoolean();
+                    break;
+
                 case "saveConfig":
                     _cfg = JsonSerializer.Deserialize<AppConfig>(root.GetProperty("config").GetRawText(), JsonOpts);
                     SaveConfig();
-                    RegisterAllHotkeys();
+                    RebuildHotkeyMap();
                     if (_cfg.MicPassthrough)
                     {
                         var err = _audio.SetMicPassthrough(true, _cfg.MicDeviceId, _cfg.SecondaryDeviceId, _cfg.MicGain);
@@ -311,6 +351,7 @@ public class MainForm : Form
                                     });
                                 }
                                 SaveConfig();
+                                RebuildHotkeyMap();
                                 PushFullState($"Added {dlg.FileNames.Length} sound(s).");
                             }
                         }
@@ -578,7 +619,7 @@ public class MainForm : Form
         _cfg.Boards.Add(board);
         _cfg.ActiveBoardId = board.Id;
         SaveConfig();
-        RegisterAllHotkeys();
+        RebuildHotkeyMap();
         PushFullState($"Imported board \"{board.Name}\"!");
     }
 
@@ -636,77 +677,178 @@ public class MainForm : Form
         if (err != null) PushFullState(err, true);
     }
 
-    // --- GLOBAL HOTKEYS ---
-    private void UnregisterAllHotkeys()
+    // --- GLOBAL LOW-LEVEL KEYBOARD HOOK (ANY KEY, NUMPAD, GAMES, NON-BLOCKING) ---
+    private void InstallKeyboardHook()
     {
-        foreach (var id in _hotkeyMap.Keys) UnregisterHotKey(Handle, id);
-        _hotkeyMap.Clear();
+        UninstallKeyboardHook();
+        _hookProc = KeyboardHookCallback;
+        _hookId = SetWindowsHookEx(WH_KEYBOARD_LL, _hookProc, GetModuleHandle(null), 0);
     }
 
-    private void RegisterAllHotkeys()
+    private void UninstallKeyboardHook()
     {
-        UnregisterAllHotkeys();
-        int nextId = 100;
-
-        void TryReg(string combo, string action)
+        if (_hookId != IntPtr.Zero)
         {
-            if (TryParseHotkey(combo, out uint mod, out uint vk))
-            {
-                if (RegisterHotKey(Handle, nextId, mod, vk))
-                    _hotkeyMap[nextId++] = action;
-            }
+            UnhookWindowsHookEx(_hookId);
+            _hookId = IntPtr.Zero;
         }
+    }
 
-        TryReg(_cfg.PanicHotkey, "panic");
+    private void RebuildHotkeyMap()
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(_cfg.PanicHotkey))
+            map[_cfg.PanicHotkey.Trim()] = "panic";
+
         foreach (var b in _cfg.Boards)
         {
-            TryReg(b.Hotkey, $"board:{b.Id}");
+            if (!string.IsNullOrWhiteSpace(b.Hotkey))
+                map[b.Hotkey.Trim()] = $"board:{b.Id}";
+
             if (b.Id == _cfg.ActiveBoardId)
             {
                 foreach (var s in b.Sections)
                     foreach (var p in s.Pads)
-                        TryReg(p.Hotkey, $"pad:{p.Id}");
+                        if (!string.IsNullOrWhiteSpace(p.Hotkey))
+                            map[p.Hotkey.Trim()] = $"pad:{p.Id}";
             }
         }
+
+        _hotkeyMap = map;
     }
 
-    private static bool TryParseHotkey(string combo, out uint mods, out uint vk)
+    private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        mods = 0; vk = 0;
-        if (string.IsNullOrWhiteSpace(combo)) return false;
-
-        foreach (var rawPart in combo.Split('+', StringSplitOptions.RemoveEmptyEntries))
+        if (nCode >= 0)
         {
-            string p = rawPart.Trim();
-            if (p.Equals("Ctrl", StringComparison.OrdinalIgnoreCase)) mods |= 0x0002;
-            else if (p.Equals("Alt", StringComparison.OrdinalIgnoreCase)) mods |= 0x0001;
-            else if (p.Equals("Shift", StringComparison.OrdinalIgnoreCase)) mods |= 0x0004;
-            else if (p.Equals("Space", StringComparison.OrdinalIgnoreCase)) vk = (uint)Keys.Space;
-            else if (p.StartsWith("Numpad", StringComparison.OrdinalIgnoreCase) && int.TryParse(p[6..], out int np))
-                vk = (uint)(Keys.NumPad0 + np);
-            else if (p.Length == 1 && char.IsDigit(p[0]))
-                vk = (uint)(Keys.D0 + (p[0] - '0'));
-            else if (Enum.TryParse<Keys>(p, true, out var key))
-                vk = (uint)key;
-        }
-        return vk != 0;
-    }
+            int msg = wParam.ToInt32();
+            var kb = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
 
-    protected override void WndProc(ref Message m)
-    {
-        if (m.Msg == WM_HOTKEY && _hotkeyMap.TryGetValue(m.WParam.ToInt32(), out var action))
-        {
-            if (action == "panic") _audio.StopAll();
-            else if (action.StartsWith("pad:")) PlayPadById(action[4..]);
-            else if (action.StartsWith("board:"))
+            if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
             {
-                _cfg.ActiveBoardId = action[6..];
-                SaveConfig();
-                RegisterAllHotkeys();
-                PushFullState($"Switched to {GetActiveBoard()?.Name}");
+                _heldVks.Remove(kb.vkCode);
+            }
+            else if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && _cfg.HotkeysEnabled && !_suppressHotkeys)
+            {
+                if (_heldVks.Add(kb.vkCode)) // Ignore auto-repeat while holding a key
+                {
+                    bool extended = (kb.flags & 0x01) != 0;
+                    string keyName = MapVkToKeyName(kb.vkCode, extended);
+                    if (keyName != null)
+                    {
+                        var sb = new StringBuilder();
+                        if ((GetAsyncKeyState(0x11) & 0x8000) != 0) sb.Append("Ctrl+");
+                        if ((GetAsyncKeyState(0x12) & 0x8000) != 0) sb.Append("Alt+");
+                        if ((GetAsyncKeyState(0x10) & 0x8000) != 0) sb.Append("Shift+");
+                        sb.Append(keyName);
+
+                        string combo = sb.ToString();
+                        if (_hotkeyMap.TryGetValue(combo, out var action))
+                        {
+                            BeginInvoke(() => ExecuteHotkeyAction(action));
+                        }
+                    }
+                }
             }
         }
-        base.WndProc(ref m);
+        return CallNextHookEx(_hookId, nCode, wParam, lParam);
+    }
+
+    private void ExecuteHotkeyAction(string action)
+    {
+        if (action == "panic")
+        {
+            _audio.StopAll();
+        }
+        else if (action.StartsWith("pad:"))
+        {
+            PlayPadById(action[4..]);
+        }
+        else if (action.StartsWith("board:"))
+        {
+            _cfg.ActiveBoardId = action[6..];
+            SaveConfig();
+            RebuildHotkeyMap();
+            PushFullState($"Switched to {GetActiveBoard()?.Name}");
+        }
+    }
+
+    private static string MapVkToKeyName(uint vk, bool extended)
+    {
+        // Ignore pure modifier keys
+        if (vk is 0x10 or 0x11 or 0x12 or 0x5B or 0x5C or >= 0xA0 and <= 0xA5)
+            return null;
+
+        // Letters A-Z & top-row digits 0-9 (layout-independent)
+        if (vk is >= 0x41 and <= 0x5A) return ((char)vk).ToString();
+        if (vk is >= 0x30 and <= 0x39) return ((char)vk).ToString();
+
+        // Function keys F1-F24
+        if (vk is >= 0x70 and <= 0x87) return $"F{vk - 0x6F}";
+
+        // Numpad 0-9 when NumLock is ON
+        if (vk is >= 0x60 and <= 0x69) return $"Numpad{vk - 0x60}";
+
+        // Numpad 0-9 & Decimal when NumLock is OFF (non-extended nav keys)
+        if (!extended)
+        {
+            switch (vk)
+            {
+                case 0x2D: return "Numpad0";
+                case 0x23: return "Numpad1";
+                case 0x28: return "Numpad2";
+                case 0x22: return "Numpad3";
+                case 0x25: return "Numpad4";
+                case 0x0C: return "Numpad5";
+                case 0x27: return "Numpad6";
+                case 0x24: return "Numpad7";
+                case 0x26: return "Numpad8";
+                case 0x21: return "Numpad9";
+                case 0x2E: return "Numpad.";
+                case 0x0D: return "Enter";
+            }
+        }
+
+        return vk switch
+        {
+            0x0D => "NumpadEnter",
+            0x6A => "Numpad*",
+            0x6B => "Numpad+",
+            0x6D => "Numpad-",
+            0x6E => "Numpad.",
+            0x6F => "Numpad/",
+            0x20 => "Space",
+            0x09 => "Tab",
+            0x08 => "Backspace",
+            0x14 => "CapsLock",
+            0x1B => "Escape",
+            0x2D => "Insert",
+            0x2E => "Delete",
+            0x24 => "Home",
+            0x23 => "End",
+            0x21 => "PageUp",
+            0x22 => "PageDown",
+            0x26 => "Up",
+            0x28 => "Down",
+            0x25 => "Left",
+            0x27 => "Right",
+            0x2C => "PrintScreen",
+            0x91 => "ScrollLock",
+            0x13 => "Pause",
+            0xC0 => "`",
+            0xBD => "-",
+            0xBB => "=",
+            0xDB => "[",
+            0xDD => "]",
+            0xDC => "\\",
+            0xBA => ";",
+            0xDE => "'",
+            0xBC => ",",
+            0xBE => ".",
+            0xBF => "/",
+            _ => null
+        };
     }
 
     [STAThread]
