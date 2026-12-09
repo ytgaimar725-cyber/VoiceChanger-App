@@ -1,3 +1,4 @@
+using System.Text;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
@@ -26,7 +27,7 @@ public class AudioEngine : IDisposable
     private readonly object _lock = new();
     private readonly List<ActivePlay> _activePlays = new();
 
-    // Recording state
+    // Studio Recorder state
     private WasapiCapture _micCap;
     private WasapiLoopbackCapture _sysCap;
     private WaveFileWriter _micWriter;
@@ -44,6 +45,25 @@ public class AudioEngine : IDisposable
     private BufferedWaveProvider _passBuffer;
     public bool IsPassthroughActive { get; private set; }
 
+    // Live Fish Voice (Mic -> VAD / PTT) state
+    private readonly object _liveLock = new();
+    private WasapiCapture _liveCap;
+    private MemoryStream _livePcm;
+    private readonly Queue<byte[]> _preRoll = new();
+    private string _liveMode = "ptt"; // ptt | vad
+    private float _liveThreshold = 0.04f;
+    private int _liveSilenceMs = 650;
+    private int _liveSampleRate = 48000;
+    private bool _pttHeld;
+    private bool _liveCapturing;
+    private DateTime _liveSpeechStartUtc;
+    private DateTime _liveLastVoiceUtc;
+    private Action<byte[]> _onUtteranceReady;
+
+    public bool IsLiveVoiceActive { get; private set; }
+    public bool IsLiveCapturing => _liveCapturing;
+    public float CurrentMicLevel { get; private set; }
+
     private class OutputLeg
     {
         public WasapiOut Out;
@@ -58,6 +78,7 @@ public class AudioEngine : IDisposable
         public DateTime StartedAt = DateTime.UtcNow;
         public double DurationSec = 1;
         public bool ManualStop;
+        public TaskCompletionSource<bool> Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     public List<AudioDeviceDto> GetOutputDevices()
@@ -113,10 +134,20 @@ public class AudioEngine : IDisposable
         return null;
     }
 
-    public string Play(PlayOptions opt)
+    public string Play(PlayOptions opt) => PlayWithHandle(opt).error;
+
+    public async Task<string> PlayAndWaitAsync(PlayOptions opt)
+    {
+        var (err, finished) = PlayWithHandle(opt);
+        if (err != null) return err;
+        if (finished != null) await finished;
+        return null;
+    }
+
+    private (string error, Task finished) PlayWithHandle(PlayOptions opt)
     {
         if (string.IsNullOrWhiteSpace(opt.FilePath) || !File.Exists(opt.FilePath))
-            return "Audio file not found.";
+            return ("Audio file not found.", null);
 
         lock (_lock)
         {
@@ -126,7 +157,7 @@ public class AudioEngine : IDisposable
                 if (existing.Count > 0)
                 {
                     foreach (var p in existing) StopPlayLocked(p);
-                    return null;
+                    return (null, Task.CompletedTask);
                 }
             }
             else if (opt.Mode == "restart")
@@ -139,7 +170,7 @@ public class AudioEngine : IDisposable
         return StartPlaybackInternal(opt);
     }
 
-    private string StartPlaybackInternal(PlayOptions opt)
+    private (string error, Task finished) StartPlaybackInternal(PlayOptions opt)
     {
         try
         {
@@ -154,7 +185,7 @@ public class AudioEngine : IDisposable
                 targets.Add((secondary, opt.SecondaryVolume));
 
             if (targets.Count == 0)
-                return "No active output device selected.";
+                return ("No active output device selected.", null);
 
             var active = new ActivePlay { PadId = opt.PadId, Options = opt };
             double totalDur = GetDuration(opt.FilePath);
@@ -219,11 +250,11 @@ public class AudioEngine : IDisposable
 
             lock (_lock) { _activePlays.Add(active); }
             foreach (var leg in active.Legs) leg.Out.Play();
-            return null;
+            return (null, active.Finished.Task);
         }
         catch (Exception ex)
         {
-            return $"Playback error: {ex.Message}";
+            return ($"Playback error: {ex.Message}", null);
         }
     }
 
@@ -238,6 +269,7 @@ public class AudioEngine : IDisposable
             try { leg.Reader?.Dispose(); } catch { }
         }
         p.Legs.Clear();
+        p.Finished.TrySetResult(true);
     }
 
     public void StopAll()
@@ -266,7 +298,256 @@ public class AudioEngine : IDisposable
         return map;
     }
 
-    // --- 3-MODE RECORDER (mic | system | both) ---
+    // --- LIVE FISH VOICE CAPTURE (PTT & AUTO-VAD) ---
+    public string StartLiveVoice(string micDeviceId, string mode, float threshold, int silenceMs, Action<byte[]> onUtteranceReady)
+    {
+        StopLiveVoice();
+        try
+        {
+            using var en = new MMDeviceEnumerator();
+            var mic = ResolveDevice(en, micDeviceId, DataFlow.Capture, true);
+            if (mic == null) return "No microphone found.";
+
+            lock (_liveLock)
+            {
+                _liveMode = mode == "vad" ? "vad" : "ptt";
+                _liveThreshold = Math.Clamp(threshold, 0.005f, 0.35f);
+                _liveSilenceMs = Math.Clamp(silenceMs, 250, 2000);
+                _onUtteranceReady = onUtteranceReady;
+                _preRoll.Clear();
+                _livePcm = null;
+                _liveCapturing = false;
+                _pttHeld = false;
+
+                _liveCap = new WasapiCapture(mic);
+                _liveSampleRate = _liveCap.WaveFormat.SampleRate;
+                _liveCap.DataAvailable += OnLiveMicData;
+                _liveCap.StartRecording();
+                IsLiveVoiceActive = true;
+            }
+            return null;
+        }
+        catch (Exception ex)
+        {
+            StopLiveVoice();
+            return $"Live mic error: {ex.Message}";
+        }
+    }
+
+    public void UpdateLiveVoiceSettings(string mode, float threshold, int silenceMs)
+    {
+        lock (_liveLock)
+        {
+            string nextMode = mode == "vad" ? "vad" : "ptt";
+            if (_liveMode != nextMode)
+            {
+                _liveMode = nextMode;
+                _pttHeld = false;
+                _liveCapturing = false;
+                _livePcm?.Dispose();
+                _livePcm = null;
+            }
+            _liveThreshold = Math.Clamp(threshold, 0.005f, 0.35f);
+            _liveSilenceMs = Math.Clamp(silenceMs, 250, 2000);
+        }
+    }
+
+    public void SetPttHeld(bool held)
+    {
+        byte[] readyWav = null;
+        lock (_liveLock)
+        {
+            if (!IsLiveVoiceActive || _liveMode != "ptt") return;
+            if (held && !_pttHeld)
+            {
+                _pttHeld = true;
+                _liveCapturing = true;
+                _livePcm?.Dispose();
+                _livePcm = new MemoryStream();
+                _liveSpeechStartUtc = DateTime.UtcNow;
+                foreach (var pre in _preRoll) _livePcm.Write(pre, 0, pre.Length);
+            }
+            else if (!held && _pttHeld)
+            {
+                _pttHeld = false;
+                readyWav = FlushLiveBufferLocked(minMs: 220);
+            }
+        }
+        if (readyWav != null) DispatchUtterance(readyWav);
+    }
+
+    public void StopLiveVoice()
+    {
+        lock (_liveLock)
+        {
+            IsLiveVoiceActive = false;
+            _liveCapturing = false;
+            _pttHeld = false;
+            CurrentMicLevel = 0;
+            try { _liveCap?.StopRecording(); } catch { }
+            try { _liveCap?.Dispose(); } catch { }
+            _liveCap = null;
+            _livePcm?.Dispose();
+            _livePcm = null;
+            _preRoll.Clear();
+            _onUtteranceReady = null;
+        }
+    }
+
+    private void OnLiveMicData(object sender, WaveInEventArgs e)
+    {
+        if (e.BytesRecorded <= 0 || _liveCap == null) return;
+
+        var fmt = _liveCap.WaveFormat;
+        byte[] mono16 = ConvertToMono16(e.Buffer, e.BytesRecorded, fmt, out float rms);
+        CurrentMicLevel = Math.Clamp(rms * 2.5f, 0f, 1f);
+
+        byte[] readyWav = null;
+        var now = DateTime.UtcNow;
+
+        lock (_liveLock)
+        {
+            if (!IsLiveVoiceActive) return;
+
+            // Keep ~280ms pre-roll buffer so first syllable never clips
+            _preRoll.Enqueue(mono16);
+            while (_preRoll.Count > 10) _preRoll.Dequeue();
+
+            if (_liveMode == "ptt")
+            {
+                if (_pttHeld && _livePcm != null)
+                {
+                    _livePcm.Write(mono16, 0, mono16.Length);
+                    if ((now - _liveSpeechStartUtc).TotalSeconds >= 20)
+                    {
+                        _pttHeld = false;
+                        readyWav = FlushLiveBufferLocked(minMs: 220);
+                    }
+                }
+            }
+            else // Auto-Talk (VAD)
+            {
+                bool speaking = rms >= _liveThreshold;
+                if (speaking)
+                {
+                    _liveLastVoiceUtc = now;
+                    if (!_liveCapturing)
+                    {
+                        _liveCapturing = true;
+                        _liveSpeechStartUtc = now;
+                        _livePcm?.Dispose();
+                        _livePcm = new MemoryStream();
+                        foreach (var pre in _preRoll) _livePcm.Write(pre, 0, pre.Length);
+                    }
+                    else
+                    {
+                        _livePcm?.Write(mono16, 0, mono16.Length);
+                    }
+                }
+                else if (_liveCapturing)
+                {
+                    _livePcm?.Write(mono16, 0, mono16.Length);
+                    if ((now - _liveLastVoiceUtc).TotalMilliseconds >= _liveSilenceMs ||
+                        (now - _liveSpeechStartUtc).TotalSeconds >= 15)
+                    {
+                        readyWav = FlushLiveBufferLocked(minMs: 320);
+                    }
+                }
+            }
+        }
+
+        if (readyWav != null) DispatchUtterance(readyWav);
+    }
+
+    private byte[] FlushLiveBufferLocked(int minMs)
+    {
+        _liveCapturing = false;
+        if (_livePcm == null) return null;
+        byte[] pcm = _livePcm.ToArray();
+        _livePcm.Dispose();
+        _livePcm = null;
+
+        double durMs = (pcm.Length / 2.0) / _liveSampleRate * 1000.0;
+        if (durMs < minMs) return null;
+        return BuildWav16Mono(pcm, _liveSampleRate);
+    }
+
+    private void DispatchUtterance(byte[] wavBytes)
+    {
+        var cb = _onUtteranceReady;
+        if (cb != null) Task.Run(() => cb(wavBytes));
+    }
+
+    private static byte[] ConvertToMono16(byte[] buffer, int bytesRecorded, WaveFormat fmt, out float rms)
+    {
+        int ch = Math.Max(1, fmt.Channels);
+        if (fmt.Encoding == WaveFormatEncoding.IeeeFloat && fmt.BitsPerSample == 32)
+        {
+            int frames = bytesRecorded / (4 * ch);
+            byte[] outBytes = new byte[frames * 2];
+            double sumSq = 0;
+            for (int i = 0; i < frames; i++)
+            {
+                float mix = 0;
+                int frameOffset = i * 4 * ch;
+                for (int c = 0; c < ch; c++)
+                    mix += BitConverter.ToSingle(buffer, frameOffset + c * 4);
+                mix /= ch;
+                mix = Math.Clamp(mix, -1f, 1f);
+                sumSq += mix * mix;
+                short s = (short)(mix * 32767f);
+                outBytes[i * 2] = (byte)(s & 0xFF);
+                outBytes[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+            }
+            rms = frames > 0 ? (float)Math.Sqrt(sumSq / frames) : 0;
+            return outBytes;
+        }
+        else // 16-bit PCM
+        {
+            int frames = bytesRecorded / (2 * ch);
+            byte[] outBytes = new byte[frames * 2];
+            double sumSq = 0;
+            for (int i = 0; i < frames; i++)
+            {
+                int mix = 0;
+                int frameOffset = i * 2 * ch;
+                for (int c = 0; c < ch; c++)
+                    mix += BitConverter.ToInt16(buffer, frameOffset + c * 2);
+                short s = (short)(mix / ch);
+                float f = s / 32768f;
+                sumSq += f * f;
+                outBytes[i * 2] = (byte)(s & 0xFF);
+                outBytes[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+            }
+            rms = frames > 0 ? (float)Math.Sqrt(sumSq / frames) : 0;
+            return outBytes;
+        }
+    }
+
+    private static byte[] BuildWav16Mono(byte[] pcm16, int sampleRate)
+    {
+        using var ms = new MemoryStream(44 + pcm16.Length);
+        using var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true);
+        int byteRate = sampleRate * 2;
+        bw.Write(Encoding.ASCII.GetBytes("RIFF"));
+        bw.Write(36 + pcm16.Length);
+        bw.Write(Encoding.ASCII.GetBytes("WAVE"));
+        bw.Write(Encoding.ASCII.GetBytes("fmt "));
+        bw.Write(16);
+        bw.Write((short)1); // PCM
+        bw.Write((short)1); // Mono
+        bw.Write(sampleRate);
+        bw.Write(byteRate);
+        bw.Write((short)2); // BlockAlign
+        bw.Write((short)16); // BitsPerSample
+        bw.Write(Encoding.ASCII.GetBytes("data"));
+        bw.Write(pcm16.Length);
+        bw.Write(pcm16);
+        bw.Flush();
+        return ms.ToArray();
+    }
+
+    // --- 3-MODE STUDIO RECORDER (mic | system | both) ---
     public string StartRecording(string mode, string micDeviceId, string loopbackDeviceId, string tempDir)
     {
         if (IsRecording) return "Already recording.";
@@ -456,6 +737,7 @@ public class AudioEngine : IDisposable
     public void Dispose()
     {
         StopAll();
+        StopLiveVoice();
         CleanupRecording();
         StopMicPassthrough();
     }
