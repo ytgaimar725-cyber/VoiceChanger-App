@@ -1,0 +1,718 @@
+using System.IO.Compression;
+using System.Net.Http.Headers;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace VoidBoard;
+
+public class SoundPadModel
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
+    public string Name { get; set; } = "Untitled";
+    public string FilePath { get; set; } = "";
+    public List<string> PoolPaths { get; set; } = new();
+    public string Hotkey { get; set; } = "";
+    public float Volume { get; set; } = 1.0f;
+    public float Pitch { get; set; } = 1.0f;
+    public double StartSec { get; set; } = 0;
+    public double EndSec { get; set; } = 0;
+    public double DurationSec { get; set; } = 0;
+    public string Mode { get; set; } = "overlap"; // overlap | restart | loop
+    public bool Favorite { get; set; } = false;
+}
+
+public class SectionModel
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
+    public string Name { get; set; } = "Section";
+    public string Color { get; set; } = "#8B5CF6";
+    public bool Collapsed { get; set; } = false;
+    public List<SoundPadModel> Pads { get; set; } = new();
+}
+
+public class BoardModel
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
+    public string Name { get; set; } = "Main Board";
+    public string Hotkey { get; set; } = "";
+    public List<SectionModel> Sections { get; set; } = new();
+}
+
+public class FishVoiceModel
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
+    public string Name { get; set; } = "";
+    public string ReferenceId { get; set; } = "";
+}
+
+public class AppConfig
+{
+    public string ActiveBoardId { get; set; } = "";
+    public string PrimaryDeviceId { get; set; } = "default";
+    public string SecondaryDeviceId { get; set; } = "none";
+    public string MicDeviceId { get; set; } = "default";
+    public float PrimaryVolume { get; set; } = 1.0f;
+    public float SecondaryVolume { get; set; } = 1.0f;
+    public bool MicPassthrough { get; set; } = false;
+    public float MicGain { get; set; } = 1.0f;
+    public string PanicHotkey { get; set; } = "Ctrl+Shift+Space";
+    public bool MinimizeToTray { get; set; } = true;
+    public string FishApiKey { get; set; } = "";
+    public string FishModel { get; set; } = "s3-pro-free";
+    public List<FishVoiceModel> FishVoices { get; set; } = new();
+    public List<BoardModel> Boards { get; set; } = new();
+}
+
+public class MainForm : Form
+{
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    [DllImport("user32.dll")]
+    private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    private const int WM_HOTKEY = 0x0312;
+
+    private readonly WebView2 _web = new();
+    private readonly AudioEngine _audio = new();
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(45) };
+    private readonly NotifyIcon _tray = new();
+    private readonly System.Windows.Forms.Timer _progressTimer = new() { Interval = 90 };
+    private readonly Dictionary<int, string> _hotkeyMap = new();
+    private readonly Dictionary<string, int> _lastPoolIndex = new();
+    private readonly Random _rng = new();
+
+    private readonly string _dataDir;
+    private readonly string _soundsDir;
+    private readonly string _tempDir;
+    private readonly string _configPath;
+    private AppConfig _cfg;
+    private bool _realExit;
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        WriteIndented = true
+    };
+
+    public MainForm()
+    {
+        _dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "VoidBoard");
+        _soundsDir = Path.Combine(_dataDir, "sounds");
+        _tempDir = Path.Combine(_dataDir, "temp");
+        _configPath = Path.Combine(_dataDir, "config.json");
+        Directory.CreateDirectory(_soundsDir);
+        Directory.CreateDirectory(_tempDir);
+
+        LoadConfig();
+
+        Text = "VoidBoard";
+        Width = 1220;
+        Height = 760;
+        MinimumSize = new Size(880, 560);
+        BackColor = Color.FromArgb(9, 9, 13);
+        StartPosition = FormStartPosition.CenterScreen;
+
+        int dark = 1;
+        DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+
+        _web.Dock = DockStyle.Fill;
+        _web.DefaultBackgroundColor = Color.FromArgb(9, 9, 13);
+        Controls.Add(_web);
+
+        SetupTray();
+
+        _progressTimer.Tick += (_, _) =>
+        {
+            if (_web.CoreWebView2 == null) return;
+            var prog = _audio.GetProgressSnapshot();
+            SendToUi(new { type = "progress", active = prog, recording = _audio.IsRecording });
+        };
+
+        Load += async (_, _) => await InitWebViewAsync();
+        FormClosing += OnClosingHandler;
+    }
+
+    private void SetupTray()
+    {
+        _tray.Icon = SystemIcons.Application;
+        _tray.Text = "VoidBoard";
+        _tray.Visible = true;
+        _tray.DoubleClick += (_, _) => { Show(); WindowState = FormWindowState.Normal; Activate(); };
+
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("Open VoidBoard", null, (_, _) => { Show(); WindowState = FormWindowState.Normal; Activate(); });
+        menu.Items.Add("Stop All Sounds", null, (_, _) => _audio.StopAll());
+        menu.Items.Add("-");
+        menu.Items.Add("Exit", null, (_, _) => { _realExit = true; Close(); });
+        _tray.ContextMenuStrip = menu;
+    }
+
+    private void OnClosingHandler(object sender, FormClosingEventArgs e)
+    {
+        if (!_realExit && _cfg.MinimizeToTray && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+        UnregisterAllHotkeys();
+        _progressTimer.Stop();
+        _audio.Dispose();
+        _tray.Visible = false;
+        _tray.Dispose();
+    }
+
+    private async Task InitWebViewAsync()
+    {
+        var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(_dataDir, "WebView2"));
+        await _web.EnsureCoreWebView2Async(env);
+        _web.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+        _web.CoreWebView2.Settings.AreDevToolsEnabled = true;
+        _web.CoreWebView2.WebMessageReceived += async (_, e) => await HandleUiMessageAsync(e.TryGetWebMessageAsString());
+
+        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("VoidBoard.ui.html");
+        using var reader = new StreamReader(stream!);
+        _web.NavigateToString(reader.ReadToEnd());
+
+        RegisterAllHotkeys();
+        if (_cfg.MicPassthrough)
+            _audio.SetMicPassthrough(true, _cfg.MicDeviceId, _cfg.SecondaryDeviceId, _cfg.MicGain);
+        _progressTimer.Start();
+    }
+
+    private void LoadConfig()
+    {
+        try
+        {
+            if (File.Exists(_configPath))
+                _cfg = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(_configPath), JsonOpts);
+        }
+        catch { }
+
+        if (_cfg == null || _cfg.Boards == null || _cfg.Boards.Count == 0)
+        {
+            var mainBoard = new BoardModel
+            {
+                Name = "Main Board",
+                Sections = new List<SectionModel>
+                {
+                    new() { Name = "Reactions", Color = "#8B5CF6" },
+                    new() { Name = "Voice & TTS", Color = "#C084FC" }
+                }
+            };
+            _cfg = new AppConfig
+            {
+                ActiveBoardId = mainBoard.Id,
+                Boards = new List<BoardModel> { mainBoard }
+            };
+            SaveConfig();
+        }
+        if (string.IsNullOrEmpty(_cfg.ActiveBoardId) || !_cfg.Boards.Any(b => b.Id == _cfg.ActiveBoardId))
+            _cfg.ActiveBoardId = _cfg.Boards[0].Id;
+    }
+
+    private void SaveConfig()
+    {
+        try { File.WriteAllText(_configPath, JsonSerializer.Serialize(_cfg, JsonOpts)); } catch { }
+    }
+
+    private void SendToUi(object payload)
+    {
+        if (_web.CoreWebView2 == null) return;
+        string json = JsonSerializer.Serialize(payload, JsonOpts);
+        if (InvokeRequired) BeginInvoke(() => _web.CoreWebView2?.PostWebMessageAsJson(json));
+        else _web.CoreWebView2.PostWebMessageAsJson(json);
+    }
+
+    private void PushFullState(string toast = null, bool isError = false)
+    {
+        SendToUi(new
+        {
+            type = "state",
+            config = _cfg,
+            outputs = _audio.GetOutputDevices(),
+            inputs = _audio.GetInputDevices(),
+            passthroughActive = _audio.IsPassthroughActive,
+            recording = _audio.IsRecording,
+            toast,
+            isError
+        });
+    }
+
+    private async Task HandleUiMessageAsync(string raw)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            string cmd = root.GetProperty("cmd").GetString();
+
+            switch (cmd)
+            {
+                case "init":
+                case "refreshDevices":
+                    PushFullState();
+                    break;
+
+                case "saveConfig":
+                    _cfg = JsonSerializer.Deserialize<AppConfig>(root.GetProperty("config").GetRawText(), JsonOpts);
+                    SaveConfig();
+                    RegisterAllHotkeys();
+                    if (_cfg.MicPassthrough)
+                    {
+                        var err = _audio.SetMicPassthrough(true, _cfg.MicDeviceId, _cfg.SecondaryDeviceId, _cfg.MicGain);
+                        if (err != null) { _cfg.MicPassthrough = false; SaveConfig(); PushFullState(err, true); break; }
+                    }
+                    else _audio.StopMicPassthrough();
+                    PushFullState();
+                    break;
+
+                case "playPad":
+                    PlayPadById(root.GetProperty("padId").GetString());
+                    break;
+
+                case "stopAll":
+                    _audio.StopAll();
+                    break;
+
+                case "pickAudioFiles":
+                    {
+                        string sectionId = root.GetProperty("sectionId").GetString();
+                        using var dlg = new OpenFileDialog
+                        {
+                            Multiselect = true,
+                            Title = "Add Audio Files to VoidBoard",
+                            Filter = "Audio Files|*.mp3;*.wav;*.ogg;*.m4a;*.wma;*.aiff;*.flac|All Files|*.*"
+                        };
+                        if (dlg.ShowDialog(this) == DialogResult.OK)
+                        {
+                            var sec = FindSection(sectionId);
+                            if (sec != null)
+                            {
+                                foreach (var file in dlg.FileNames)
+                                {
+                                    string ext = Path.GetExtension(file);
+                                    string dest = Path.Combine(_soundsDir, $"{Guid.NewGuid():N}{ext}");
+                                    File.Copy(file, dest, true);
+                                    sec.Pads.Add(new SoundPadModel
+                                    {
+                                        Name = Path.GetFileNameWithoutExtension(file),
+                                        FilePath = dest,
+                                        DurationSec = _audio.GetDuration(dest)
+                                    });
+                                }
+                                SaveConfig();
+                                PushFullState($"Added {dlg.FileNames.Length} sound(s).");
+                            }
+                        }
+                        break;
+                    }
+
+                case "addPoolFiles":
+                    {
+                        string padId = root.GetProperty("padId").GetString();
+                        var pad = FindPad(padId);
+                        if (pad == null) break;
+                        using var dlg = new OpenFileDialog
+                        {
+                            Multiselect = true,
+                            Title = "Add Randomizer Pool Clips",
+                            Filter = "Audio Files|*.mp3;*.wav;*.m4a;*.wma|All Files|*.*"
+                        };
+                        if (dlg.ShowDialog(this) == DialogResult.OK)
+                        {
+                            if (pad.PoolPaths.Count == 0 && !string.IsNullOrEmpty(pad.FilePath))
+                                pad.PoolPaths.Add(pad.FilePath);
+                            foreach (var file in dlg.FileNames)
+                            {
+                                string dest = Path.Combine(_soundsDir, $"{Guid.NewGuid():N}{Path.GetExtension(file)}");
+                                File.Copy(file, dest, true);
+                                pad.PoolPaths.Add(dest);
+                            }
+                            SaveConfig();
+                            PushFullState($"Pool now has {pad.PoolPaths.Count} clips.");
+                        }
+                        break;
+                    }
+
+                case "startRecord":
+                    {
+                        string mode = root.GetProperty("mode").GetString();
+                        string micId = root.GetProperty("micId").GetString();
+                        string sysId = root.GetProperty("sysId").GetString();
+                        var err = _audio.StartRecording(mode, micId, sysId, _tempDir);
+                        if (err != null) PushFullState(err, true);
+                        else SendToUi(new { type = "recordState", recording = true });
+                        break;
+                    }
+
+                case "stopRecord":
+                    {
+                        string name = root.GetProperty("name").GetString();
+                        string sectionId = root.GetProperty("sectionId").GetString();
+                        string finalPath = Path.Combine(_soundsDir, $"rec_{Guid.NewGuid():N}.wav");
+                        var (ok, err) = _audio.StopRecordingAndSave(finalPath);
+                        SendToUi(new { type = "recordState", recording = false });
+                        if (!ok) { PushFullState(err, true); break; }
+
+                        var sec = FindSection(sectionId) ?? GetActiveBoard()?.Sections.FirstOrDefault();
+                        if (sec != null)
+                        {
+                            sec.Pads.Add(new SoundPadModel
+                            {
+                                Name = string.IsNullOrWhiteSpace(name) ? $"Clip {DateTime.Now:HH:mm:ss}" : name.Trim(),
+                                FilePath = finalPath,
+                                DurationSec = _audio.GetDuration(finalPath)
+                            });
+                            SaveConfig();
+                            PushFullState("Recording saved to board!");
+                        }
+                        break;
+                    }
+
+                case "fishTts":
+                    {
+                        string text = root.GetProperty("text").GetString();
+                        string refId = root.TryGetProperty("referenceId", out var rEl) ? rEl.GetString() : "";
+                        string model = root.TryGetProperty("model", out var mEl) ? mEl.GetString() : _cfg.FishModel;
+                        float speed = root.TryGetProperty("speed", out var sEl) ? sEl.GetSingle() : 1.0f;
+                        bool saveToPad = root.GetProperty("saveToPad").GetBoolean();
+                        string padName = root.TryGetProperty("padName", out var nEl) ? nEl.GetString() : "";
+                        string sectionId = root.TryGetProperty("sectionId", out var secEl) ? secEl.GetString() : "";
+                        await RunFishTtsAsync(text, refId, model, speed, saveToPad, padName, sectionId);
+                        break;
+                    }
+
+                case "exportBoard":
+                    ExportActiveBoard();
+                    break;
+
+                case "importBoard":
+                    ImportBoardZip();
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            PushFullState($"Error: {ex.Message}", true);
+        }
+    }
+
+    private async Task RunFishTtsAsync(string text, string referenceId, string model, float speed, bool saveToPad, string padName, string sectionId)
+    {
+        if (string.IsNullOrWhiteSpace(_cfg.FishApiKey))
+        {
+            SendToUi(new { type = "ttsDone" });
+            PushFullState("Add your Fish Audio API key first.", true);
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            SendToUi(new { type = "ttsDone" });
+            PushFullState("Enter some text to speak.", true);
+            return;
+        }
+
+        try
+        {
+            var body = new Dictionary<string, object>
+            {
+                ["text"] = text,
+                ["format"] = "mp3",
+                ["latency"] = "balanced",
+                ["prosody"] = new { speed = Math.Clamp(speed, 0.5f, 2.0f) }
+            };
+            if (!string.IsNullOrWhiteSpace(referenceId))
+                body["reference_id"] = referenceId.Trim();
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.fish.audio/v1/tts");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _cfg.FishApiKey.Trim());
+            req.Headers.Add("model", string.IsNullOrWhiteSpace(model) ? "s3-pro-free" : model.Trim());
+            req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+
+            using var resp = await _http.SendAsync(req);
+            if (!resp.IsSuccessStatusCode)
+            {
+                string errBody = await resp.Content.ReadAsStringAsync();
+                SendToUi(new { type = "ttsDone" });
+                PushFullState($"Fish Audio {(int)resp.StatusCode}: {errBody[..Math.Min(120, errBody.Length)]}", true);
+                return;
+            }
+
+            byte[] mp3 = await resp.Content.ReadAsByteArrayAsync();
+            string outPath = saveToPad
+                ? Path.Combine(_soundsDir, $"tts_{Guid.NewGuid():N}.mp3")
+                : Path.Combine(_tempDir, $"tts_live_{Guid.NewGuid():N}.mp3");
+            await File.WriteAllBytesAsync(outPath, mp3);
+
+            if (saveToPad)
+            {
+                var sec = FindSection(sectionId) ?? GetActiveBoard()?.Sections.FirstOrDefault();
+                if (sec != null)
+                {
+                    string cleanName = string.IsNullOrWhiteSpace(padName)
+                        ? (text.Length > 22 ? text[..22] + "…" : text)
+                        : padName.Trim();
+                    var pad = new SoundPadModel
+                    {
+                        Name = cleanName,
+                        FilePath = outPath,
+                        DurationSec = _audio.GetDuration(outPath)
+                    };
+                    sec.Pads.Add(pad);
+                    SaveConfig();
+                    PlayPadModel(pad);
+                    SendToUi(new { type = "ttsDone" });
+                    PushFullState("TTS saved to pad & playing!");
+                    return;
+                }
+            }
+
+            _audio.Play(new PlayOptions
+            {
+                PadId = "tts_live",
+                FilePath = outPath,
+                Volume = 1.0f,
+                Mode = "restart",
+                PrimaryDeviceId = _cfg.PrimaryDeviceId,
+                SecondaryDeviceId = _cfg.SecondaryDeviceId,
+                PrimaryVolume = _cfg.PrimaryVolume,
+                SecondaryVolume = _cfg.SecondaryVolume
+            });
+            SendToUi(new { type = "ttsDone" });
+            PushFullState("Playing Fish Audio TTS...");
+        }
+        catch (Exception ex)
+        {
+            SendToUi(new { type = "ttsDone" });
+            PushFullState($"Fish Audio failed: {ex.Message}", true);
+        }
+    }
+
+    private void ExportActiveBoard()
+    {
+        var board = GetActiveBoard();
+        if (board == null) return;
+        using var dlg = new SaveFileDialog
+        {
+            Title = "Export Board Pack",
+            FileName = $"{board.Name.Replace(" ", "_")}.zip",
+            Filter = "VoidBoard Pack (*.zip)|*.zip"
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+        if (File.Exists(dlg.FileName)) File.Delete(dlg.FileName);
+        var clone = JsonSerializer.Deserialize<BoardModel>(JsonSerializer.Serialize(board, JsonOpts), JsonOpts);
+
+        using var zip = ZipFile.Open(dlg.FileName, ZipArchiveMode.Create);
+        var added = new HashSet<string>();
+        foreach (var sec in clone.Sections)
+        {
+            foreach (var pad in sec.Pads)
+            {
+                if (File.Exists(pad.FilePath))
+                {
+                    string fn = Path.GetFileName(pad.FilePath);
+                    if (added.Add(fn)) zip.CreateEntryFromFile(pad.FilePath, $"sounds/{fn}");
+                    pad.FilePath = fn;
+                }
+                for (int i = 0; i < pad.PoolPaths.Count; i++)
+                {
+                    if (File.Exists(pad.PoolPaths[i]))
+                    {
+                        string fn = Path.GetFileName(pad.PoolPaths[i]);
+                        if (added.Add(fn)) zip.CreateEntryFromFile(pad.PoolPaths[i], $"sounds/{fn}");
+                        pad.PoolPaths[i] = fn;
+                    }
+                }
+            }
+        }
+        var meta = zip.CreateEntry("board.json");
+        using var sw = new StreamWriter(meta.Open());
+        sw.Write(JsonSerializer.Serialize(clone, JsonOpts));
+        PushFullState("Board exported successfully!");
+    }
+
+    private void ImportBoardZip()
+    {
+        using var dlg = new OpenFileDialog { Title = "Import VoidBoard Pack", Filter = "VoidBoard Pack (*.zip)|*.zip" };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+        using var zip = ZipFile.OpenRead(dlg.FileName);
+        var meta = zip.GetEntry("board.json");
+        if (meta == null) { PushFullState("Invalid pack (missing board.json).", true); return; }
+
+        using var sr = new StreamReader(meta.Open());
+        var board = JsonSerializer.Deserialize<BoardModel>(sr.ReadToEnd(), JsonOpts);
+        board.Id = Guid.NewGuid().ToString("N")[..8];
+
+        var fileMap = new Dictionary<string, string>();
+        foreach (var entry in zip.Entries.Where(e => e.FullName.StartsWith("sounds/") && !string.IsNullOrEmpty(e.Name)))
+        {
+            string dest = Path.Combine(_soundsDir, $"{Guid.NewGuid():N}{Path.GetExtension(entry.Name)}");
+            entry.ExtractToFile(dest, true);
+            fileMap[entry.Name] = dest;
+        }
+
+        foreach (var sec in board.Sections)
+        {
+            sec.Id = Guid.NewGuid().ToString("N")[..8];
+            foreach (var pad in sec.Pads)
+            {
+                pad.Id = Guid.NewGuid().ToString("N")[..8];
+                if (fileMap.TryGetValue(pad.FilePath, out var mapped)) pad.FilePath = mapped;
+                for (int i = 0; i < pad.PoolPaths.Count; i++)
+                    if (fileMap.TryGetValue(pad.PoolPaths[i], out var mp)) pad.PoolPaths[i] = mp;
+            }
+        }
+
+        _cfg.Boards.Add(board);
+        _cfg.ActiveBoardId = board.Id;
+        SaveConfig();
+        RegisterAllHotkeys();
+        PushFullState($"Imported board \"{board.Name}\"!");
+    }
+
+    private BoardModel GetActiveBoard() => _cfg.Boards.FirstOrDefault(b => b.Id == _cfg.ActiveBoardId);
+
+    private SectionModel FindSection(string id)
+    {
+        foreach (var b in _cfg.Boards)
+            foreach (var s in b.Sections)
+                if (s.Id == id) return s;
+        return null;
+    }
+
+    private SoundPadModel FindPad(string id)
+    {
+        foreach (var b in _cfg.Boards)
+            foreach (var s in b.Sections)
+                foreach (var p in s.Pads)
+                    if (p.Id == id) return p;
+        return null;
+    }
+
+    private void PlayPadById(string padId)
+    {
+        var pad = FindPad(padId);
+        if (pad != null) PlayPadModel(pad);
+    }
+
+    private void PlayPadModel(SoundPadModel pad)
+    {
+        string path = pad.FilePath;
+        if (pad.PoolPaths != null && pad.PoolPaths.Count > 1)
+        {
+            int last = _lastPoolIndex.TryGetValue(pad.Id, out var li) ? li : -1;
+            int idx;
+            do { idx = _rng.Next(pad.PoolPaths.Count); } while (idx == last && pad.PoolPaths.Count > 1);
+            _lastPoolIndex[pad.Id] = idx;
+            path = pad.PoolPaths[idx];
+        }
+
+        var err = _audio.Play(new PlayOptions
+        {
+            PadId = pad.Id,
+            FilePath = path,
+            Volume = pad.Volume,
+            Pitch = pad.Pitch,
+            StartSec = pad.StartSec,
+            EndSec = pad.EndSec,
+            Mode = pad.Mode,
+            PrimaryDeviceId = _cfg.PrimaryDeviceId,
+            SecondaryDeviceId = _cfg.SecondaryDeviceId,
+            PrimaryVolume = _cfg.PrimaryVolume,
+            SecondaryVolume = _cfg.SecondaryVolume
+        });
+        if (err != null) PushFullState(err, true);
+    }
+
+    // --- GLOBAL HOTKEYS ---
+    private void UnregisterAllHotkeys()
+    {
+        foreach (var id in _hotkeyMap.Keys) UnregisterHotKey(Handle, id);
+        _hotkeyMap.Clear();
+    }
+
+    private void RegisterAllHotkeys()
+    {
+        UnregisterAllHotkeys();
+        int nextId = 100;
+
+        void TryReg(string combo, string action)
+        {
+            if (TryParseHotkey(combo, out uint mod, out uint vk))
+            {
+                if (RegisterHotKey(Handle, nextId, mod, vk))
+                    _hotkeyMap[nextId++] = action;
+            }
+        }
+
+        TryReg(_cfg.PanicHotkey, "panic");
+        foreach (var b in _cfg.Boards)
+        {
+            TryReg(b.Hotkey, $"board:{b.Id}");
+            if (b.Id == _cfg.ActiveBoardId)
+            {
+                foreach (var s in b.Sections)
+                    foreach (var p in s.Pads)
+                        TryReg(p.Hotkey, $"pad:{p.Id}");
+            }
+        }
+    }
+
+    private static bool TryParseHotkey(string combo, out uint mods, out uint vk)
+    {
+        mods = 0; vk = 0;
+        if (string.IsNullOrWhiteSpace(combo)) return false;
+
+        foreach (var rawPart in combo.Split('+', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string p = rawPart.Trim();
+            if (p.Equals("Ctrl", StringComparison.OrdinalIgnoreCase)) mods |= 0x0002;
+            else if (p.Equals("Alt", StringComparison.OrdinalIgnoreCase)) mods |= 0x0001;
+            else if (p.Equals("Shift", StringComparison.OrdinalIgnoreCase)) mods |= 0x0004;
+            else if (p.Equals("Space", StringComparison.OrdinalIgnoreCase)) vk = (uint)Keys.Space;
+            else if (p.StartsWith("Numpad", StringComparison.OrdinalIgnoreCase) && int.TryParse(p[6..], out int np))
+                vk = (uint)(Keys.NumPad0 + np);
+            else if (p.Length == 1 && char.IsDigit(p[0]))
+                vk = (uint)(Keys.D0 + (p[0] - '0'));
+            else if (Enum.TryParse<Keys>(p, true, out var key))
+                vk = (uint)key;
+        }
+        return vk != 0;
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_HOTKEY && _hotkeyMap.TryGetValue(m.WParam.ToInt32(), out var action))
+        {
+            if (action == "panic") _audio.StopAll();
+            else if (action.StartsWith("pad:")) PlayPadById(action[4..]);
+            else if (action.StartsWith("board:"))
+            {
+                _cfg.ActiveBoardId = action[6..];
+                SaveConfig();
+                RegisterAllHotkeys();
+                PushFullState($"Switched to {GetActiveBoard()?.Name}");
+            }
+        }
+        base.WndProc(ref m);
+    }
+
+    [STAThread]
+    static void Main()
+    {
+        ApplicationConfiguration.Initialize();
+        Application.Run(new MainForm());
+    }
+}
